@@ -29,7 +29,7 @@ async def deepgram_connection(audio_generator):
                 "Content-Type": "audio/mulaw; rate=8000"
             }
         ) as dg_ws:
-            print("✅ Connected to Deepgram WebSocket")
+            print("✅ Connected to Deepgram WebSocket!")
 
             async def receive_transcripts():
                 try:
