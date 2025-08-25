@@ -1,18 +1,20 @@
-# twilio_audio_listener.py — Manual WebSocket to Deepgram API
+# twilio_audio_listener.py — Deepgram + send updates to Node/UI
 import asyncio
 import websockets
 import base64
 import json
 import os
 import sys
+from datetime import datetime
+
+from rag_service import answer_with_rag  # your RAG function
 
 DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY")
 if not DEEPGRAM_API_KEY:
     print("❌ Missing Deepgram API Key. Set DEEPGRAM_API_KEY in your environment.")
     sys.exit(1)
 
-# We're telling Deepgram that we're sending 8kHz μ-law audio
-DEEPGRAM_WS_ENDPOINT = (
+DG_ENDPOINT = (
     "wss://api.deepgram.com/v1/listen"
     "?punctuate=true"
     "&language=en-US"
@@ -20,41 +22,62 @@ DEEPGRAM_WS_ENDPOINT = (
     "&sample_rate=8000"
 )
 
-async def deepgram_connection(audio_generator):
+async def deepgram_connection(audio_generator, send_to_node):
+    # send_to_node: coroutine that pushes JSON back to Node (which broadcasts to UI)
     try:
         async with websockets.connect(
-            DEEPGRAM_WS_ENDPOINT,
-            extra_headers={
-                "Authorization": f"Token {DEEPGRAM_API_KEY}",
-                "Content-Type": "audio/mulaw; rate=8000"
-            }
+            DG_ENDPOINT,
+            extra_headers={"Authorization": f"Token {DEEPGRAM_API_KEY}"}
         ) as dg_ws:
-            print("✅ Connected to Deepgram WebSocket!")
+            print("✅ Connected to Deepgram WebSocket")
 
             async def receive_transcripts():
                 try:
                     async for message in dg_ws:
-                        try:
-                            data = json.loads(message)
-                            print("📦 Raw Deepgram message:", json.dumps(data, indent=2))
-                            if 'channel' in data and 'alternatives' in data['channel']:
-                                transcript = data['channel']['alternatives'][0].get('transcript')
-                                if transcript:
-                                    print("📝 Transcript:", transcript)
-                        except Exception as e:
-                            print("⚠️ Error parsing Deepgram message:", e)
+                        data = json.loads(message)
+                        if data.get("type") == "Results":
+                            is_final = bool(data.get("is_final"))
+                            alt = (data.get("channel", {})
+                                   .get("alternatives", [{}])[0])
+                            transcript = (alt.get("transcript") or "").strip()
+
+                            # Always stream partials to UI for debugging
+                            payload = {
+                                "type": "transcript",
+                                "final": is_final,
+                                "text": transcript,
+                                "at": datetime.utcnow().isoformat() + "Z"
+                            }
+                            await send_to_node(payload)
+
+                            if is_final and transcript:
+                                # Run RAG and push suggestions
+                                try:
+                                    rag = answer_with_rag(transcript)
+                                    await send_to_node({
+                                        "type": "suggestions",
+                                        "for": transcript,
+                                        "answer": rag["answer"],
+                                        "sources": rag.get("sources", []),
+                                        "at": datetime.utcnow().isoformat() + "Z"
+                                    })
+                                except Exception as e:
+                                    await send_to_node({
+                                        "type": "error",
+                                        "stage": "rag",
+                                        "message": str(e)
+                                    })
                 except websockets.exceptions.ConnectionClosedOK:
                     print("🔌 Deepgram WebSocket closed cleanly.")
                 except Exception as e:
                     print("⚠️ Error receiving from Deepgram:", e)
 
-            receive_task = asyncio.create_task(receive_transcripts())
+            receiver_task = asyncio.create_task(receive_transcripts())
 
             try:
                 async for audio_chunk in audio_generator:
                     try:
-                        print("📤 Sending audio to Deepgram:", audio_chunk[:16].hex())
-                        await dg_ws.send(audio_chunk)  # ← send raw binary, not JSON
+                        await dg_ws.send(audio_chunk)  # raw binary
                     except websockets.exceptions.ConnectionClosed:
                         print("🔌 Deepgram WebSocket closed while sending audio.")
                         break
@@ -65,13 +88,12 @@ async def deepgram_connection(audio_generator):
                     await dg_ws.send(json.dumps({"type": "CloseStream"}))
                 except Exception:
                     pass
-                await receive_task
+                await receiver_task
     except Exception as e:
         print("❌ Failed to connect to Deepgram WebSocket:", e)
 
-
-async def handle_node_connection(websocket):
-    print("🟢 Node connected — waiting for audio to start Deepgram stream...")
+async def handle_node_connection(node_ws):
+    print("🟢 Node connected — streaming audio to Deepgram and sending updates back...")
 
     audio_queue = asyncio.Queue()
 
@@ -82,24 +104,23 @@ async def handle_node_connection(websocket):
                 break
             yield audio
 
-    dg_task = asyncio.create_task(deepgram_connection(audio_generator()))
+    async def send_to_node(obj: dict):
+        try:
+            await node_ws.send(json.dumps(obj))
+        except Exception as e:
+            print("⚠️ Failed to send update to Node:", e)
+
+    dg_task = asyncio.create_task(deepgram_connection(audio_generator(), send_to_node))
 
     try:
-        async for message in websocket:
+        async for message in node_ws:
             try:
                 data = json.loads(message)
                 if "audio" in data and data["audio"]:
-                    try:
-                        audio = base64.b64decode(data["audio"])
-                        sample_vals = list(audio)
-                        min_val = min(sample_vals)
-                        max_val = max(sample_vals)
-                        print(f"🔉 Received audio chunk: {len(audio)} bytes | Range: {min_val}-{max_val}")
-                        await audio_queue.put(audio)
-                    except Exception as decode_err:
-                        print("⚠️ Failed to decode audio:", decode_err)
+                    audio = base64.b64decode(data["audio"])
+                    await audio_queue.put(audio)
                 else:
-                    print("⚠️ Invalid message format or empty audio:", data)
+                    print("⚠️ Invalid message from Node:", data)
             except Exception as e:
                 print("⚠️ Inner loop error:", e)
     except Exception as e:
@@ -107,7 +128,6 @@ async def handle_node_connection(websocket):
     finally:
         await audio_queue.put(None)
         await dg_task
-
 
 async def main():
     async with websockets.serve(handle_node_connection, "localhost", 9000):
